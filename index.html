@@ -2207,23 +2207,45 @@ const odCfg=()=>lsj('ks_od_cfg',{clientId:''}),odTok=()=>lsj('ks_od_tok',null),o
 const odConnected=()=>!!(odTok()&&odCfg().clientId);
 const odRedirect=()=>location.origin+location.pathname;
 const b64u=u=>btoa(String.fromCharCode(...u)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
-async function odConnect(){
+async function odConnect(silent){
   const cid=odCfg().clientId;if(!cid){toast('Paste your Application (client) ID first',true);return}
   const v=b64u(crypto.getRandomValues(new Uint8Array(48))),ch=b64u(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(v)))),st=b64u(crypto.getRandomValues(new Uint8Array(12)));
-  sessionStorage.setItem('ks_od_pkce',JSON.stringify({v,st}));
-  location.href=OD_AUTH+'authorize?'+new URLSearchParams({client_id:cid,response_type:'code',redirect_uri:odRedirect(),response_mode:'query',scope:OD_SCOPE,state:st,code_challenge:ch,code_challenge_method:'S256',prompt:'select_account'});
+  sessionStorage.setItem('ks_od_pkce',JSON.stringify({v,st,silent:!!silent}));
+  location.href=OD_AUTH+'authorize?'+new URLSearchParams({client_id:cid,response_type:'code',redirect_uri:odRedirect(),response_mode:'query',scope:OD_SCOPE,state:st,code_challenge:ch,code_challenge_method:'S256',prompt:silent?'none':'select_account'});
 }
 async function odTokenReq(params){
   const r=await fetch(OD_AUTH+'token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({client_id:odCfg().clientId,scope:OD_SCOPE,...params})});
-  const j=await r.json();if(!r.ok)throw new Error(j.error_description||j.error||'Sign-in failed');
-  const old=odTok()||{};lss('ks_od_tok',{access:j.access_token,refresh:j.refresh_token||old.refresh,exp:Date.now()+(j.expires_in-120)*1000});
+  const j=await r.json();if(!r.ok){const e=new Error(j.error_description||j.error||'Sign-in failed');e.reauth=/invalid_grant|interaction_required|AADSTS700084|AADSTS70008|AADSTS50173|AADSTS700082/i.test((j.error||'')+' '+(j.error_description||''));throw e}
+  const old=odTok()||{};lss('ks_od_tok',{access:j.access_token,refresh:j.refresh_token||old.refresh,exp:Date.now()+(j.expires_in-120)*1000,iat:params.grant_type==='authorization_code'?Date.now():(old.iat||0)});
 }
 async function odHandleRedirect(){
   const q=new URLSearchParams(location.search),code=q.get('code'),st=q.get('state');
-  if(q.get('error')){toast('OneDrive sign-in: '+(q.get('error_description')||q.get('error')),true);history.replaceState(null,'',location.pathname);return}
+  if(q.get('error')){const p0=JSON.parse(sessionStorage.getItem('ks_od_pkce')||'null');history.replaceState(null,'',location.pathname);
+    if(p0&&p0.silent){try{localStorage.setItem('ks_od_silent_fail',String(Date.now()))}catch(_){}odAuthFail();return}
+    toast('OneDrive sign-in: '+(q.get('error_description')||q.get('error')),true);return}
   if(!code||!st)return;const p=JSON.parse(sessionStorage.getItem('ks_od_pkce')||'null');
   if(!p||p.st!==st)return;history.replaceState(null,'',location.pathname);
-  try{await odTokenReq({grant_type:'authorization_code',code,redirect_uri:odRedirect(),code_verifier:p.v});sessionStorage.removeItem('ks_od_pkce');toast('OneDrive connected');odSync(true);odSheet()}catch(e){toast(String(e.message||e),true)}
+  try{await odTokenReq({grant_type:'authorization_code',code,redirect_uri:odRedirect(),code_verifier:p.v});sessionStorage.removeItem('ks_od_pkce');const s0=odState();s0.err='';lss('ks_od_state',s0);try{localStorage.removeItem('ks_od_silent_fail')}catch(_){}odBanner();toast(p.silent?'OneDrive reconnected':'OneDrive connected');odSync(true);if(!p.silent)odSheet()}catch(e){toast(String(e.message||e),true)}
+}
+/* Microsoft ends a single-page-app sign-in every 24 hours; renew it quietly, and if that is refused show a one-tap reconnect banner */
+const OD_AUTHERR=/AADSTS|refresh token|invalid_grant|Sign in again|interaction_required|expired/i;
+function odBanner(){
+  let b=document.getElementById('odBanner');const st=odState(),bad=odConnected()&&st.err&&OD_AUTHERR.test(st.err);
+  if(!bad){if(b)b.remove();return}
+  if(!b){b=document.createElement('div');b.id='odBanner';b.style.cssText='position:fixed;left:10px;right:10px;bottom:calc(76px + env(safe-area-inset-bottom,0px));z-index:9999;background:#cca735;color:#2a2a28;border-radius:12px;padding:10px 12px;display:flex;gap:10px;align-items:center;box-shadow:0 4px 16px rgba(0,0,0,.25);font:600 13px/1.3 system-ui,sans-serif';
+    b.innerHTML='<span style="flex:1">OneDrive sign-in expired — this device has stopped syncing.</span><button style="border:0;background:#4a4a4a;color:#fff;border-radius:8px;padding:8px 12px;font-weight:700">Reconnect</button>';
+    b.querySelector('button').onclick=()=>odConnect(false);document.body.appendChild(b)}
+}
+function odAuthFail(){const st=odState();st.err='Sign-in expired — tap Reconnect';lss('ks_od_state',st);odBanner();odStatus()}
+function odSilentCheck(){
+  if(!odConnected()||!navigator.onLine)return;
+  const t=odTok()||{},st=odState(),now=Date.now(),hrs=h=>h*3600e3;
+  const old=t.iat&&now-t.iat>hrs(20),dead=st.err&&OD_AUTHERR.test(st.err);
+  if(!(old||dead))return;
+  const at=+localStorage.getItem('ks_od_silent_at')||0,fail=+localStorage.getItem('ks_od_silent_fail')||0;
+  if(now-at<120000||now-fail<hrs(1))return;
+  try{localStorage.setItem('ks_od_silent_at',String(now))}catch(_){}
+  odConnect(true)
 }
 async function odAccess(){
   let t=odTok();if(!t)throw new Error('Not connected');
@@ -2272,8 +2294,8 @@ async function odSync(manual){
     for(const [id,name] of Object.entries(files)){if(st.done['f:'+id])continue;const b=await fileGetLocal(id);if(!b)continue;await odPut(`files/${id}__${safeN(name)}`,b);st.done['f:'+id]=1;up++;odStatus('Backing up… '+up)}
     for(const r of S.reports){if(r.type!=='works'||r.status!=='complete')continue;const k='pdf:'+r.id+':'+(r.completedAt||0);if(st.done[k])continue;await odPut(worksPdfPath(r),await makePdf(r));st.done[k]=1;up++;odStatus('Backing up… '+up)}
     st.last=Date.now();st.n=(st.n||0)+up;lss('ks_od_state',st);if(manual)toast(up?`Backed up ${up} item${up>1?'s':''} to OneDrive`:'OneDrive is already up to date');
-  }catch(e){st.err=String(e.message||e);lss('ks_od_state',st);if(manual)toast('OneDrive: '+st.err,true)}
-  odBusy=false;odStatus();
+  }catch(e){st.err=e.reauth?'Sign-in expired — tap Reconnect':String(e.message||e);lss('ks_od_state',st);if(manual)toast('OneDrive: '+st.err,true)}
+  odBusy=false;odStatus();odBanner();
 }
 function odSchedule(){if(!odConnected())return;clearTimeout(odTimer);odTimer=setTimeout(()=>odSync(false),20000)}
 (function(){const _s=save;save=function(){_s();odSchedule()}})();
@@ -2315,7 +2337,7 @@ function odSheet(){
   sheet(`<div class="sh-hd"><h2>OneDrive backup</h2><button class="icon-btn" style="background:var(--cream);color:var(--ink);border-color:var(--border)" data-act="close">${icon('x')}</button></div><div class="sh-bd">
    <p class="hint" style="margin-top:0">Everything in the app — jobs, tasks, staff, reports, photos, signatures and attachments — is copied to a <b>Keystone Ops</b> folder in OneDrive (Apps ▸ Keystone Ops). Changes are copied across automatically. <b>The app can only add or update files there; it can never delete them</b>, so removing something in the app leaves its OneDrive copy untouched.</p><p class="hint">The <b>To Do list is shared</b> between every phone that connects with the <b>same Microsoft account</b>: tasks assigned to a person appear on their phone (matched by name) and put a number on the To Do tab.</p>
    ${on?`<div class="rinfo"><b>Connected.</b> <span id="odStatus"></span></div>
-     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px"><button class="btn gold" data-od="now">Back up now</button><button class="btn" data-od="recover">Recover missing items</button></div>
+     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px"><button class="btn gold" data-od="now">Back up now</button><button class="btn" data-od="recover">Recover missing items</button><button class="btn" data-od="reauth">Reconnect</button></div>
      <div class="hint">“Recover” adds back anything that’s in OneDrive but no longer in the app (for example something deleted by mistake). It never overwrites or removes anything on this device.</div>
      <div style="margin-top:10px"><button class="btn sm" data-od="disc">Disconnect this device</button></div>`
    :`<div class="fld"><label for="odCid">Application (client) ID</label><input id="odCid" value="${esc(c.clientId||'')}" placeholder="e.g. 3f2a…-…-…" autocomplete="off"><div class="hint">One-off set-up in Microsoft (free) — see the steps below.</div></div>
@@ -2333,10 +2355,10 @@ function odSheet(){
 document.addEventListener('click',async e=>{
   const t=e.target.closest('[data-od]');if(!t)return;const a=t.dataset.od;
   if(a==='connect'){const v=($('#odCid').value||'').trim();if(!/^[0-9a-f-]{30,}$/i.test(v)){toast('That doesn’t look like a client ID',true);return}lss('ks_od_cfg',{clientId:v});odConnect()}
-  if(a==='now')odSync(true);if(a==='recover')odRecover();if(a==='zip')odDownloadAll();
+  if(a==='reauth')odConnect(false);if(a==='now')odSync(true);if(a==='recover')odRecover();if(a==='zip')odDownloadAll();
   if(a==='disc'){const c=await askChoice('Disconnect OneDrive','This device will stop backing up. Nothing in OneDrive is deleted.',[{v:'ok',t:'Disconnect',cls:'danger'}]);if(c==='ok'){try{localStorage.removeItem('ks_od_tok')}catch(_){}odSheet()}}
 });
-odHandleRedirect();if(odConnected())setTimeout(()=>odSync(false),4000);
+odHandleRedirect();if(odConnected()){setTimeout(()=>odSync(false),4000);odBanner();setTimeout(odSilentCheck,1500);document.addEventListener('visibilitychange',()=>{if(!document.hidden)setTimeout(odSilentCheck,800)})}
 
 /* ---- attachments follow the jobs between phones ---- */
 const odFileName=(id,name)=>`files/${id}__${safeN(name)}`;
@@ -2918,6 +2940,7 @@ async function tsSync(manual){
   try{if(await staffSync())changed=true}catch(e){err=err||String(e.message||e)}
   for(const sc of SYNCS){try{if(await syncColl(sc,mine))changed=true}catch(e){err=err||String(e.message||e)}}
   if(!err&&!localStorage.getItem('ks_demo_purged')){const nj=S.jobs.length,nt=S.tasks.length;S.jobs=S.jobs.filter(j=>!/^j[1-4]$/.test(j.id));S.tasks=S.tasks.filter(t=>!/^t[123]$/.test(t.id));try{localStorage.setItem('ks_demo_purged','1')}catch(e){}if(S.jobs.length!==nj||S.tasks.length!==nt)changed=true}
+  if(err&&/AADSTS|refresh token|invalid_grant|Sign in again|interaction_required|expired/i.test(err)){odAuthFail();err=''}
   if(changed){save();render()}
   if(mine.length)toast(mine.length===1?'New task for you: '+mine[0]:mine.length+' new tasks for you',false);
   else if(err&&manual)toast('Sync: '+err,true);else if(manual)toast('Everything is up to date');
